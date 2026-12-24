@@ -6,8 +6,10 @@
 package dns
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
@@ -284,6 +286,49 @@ func TestLinuxDNSMode(t *testing.T) {
 				"dns: [rc=nm resolved=not-in-use ret=direct]",
 			want: "direct",
 		},
+		{
+			// regression test for https://github.com/tailscale/tailscale/issues/19062
+			//
+			// Direct mode leaves its file behind after an unclean
+			// shutdown. The header has "resolvconf" in a URL.
+			name: "left_behind_by_direct_mode_resolvectl",
+			env: env(
+				directModeFiles(),
+				resolvedRunning(),
+				resolvconfIsResolvectl()),
+			wantLog: "dns: [resolved-ping=yes rc=resolvconf resolvconf=openresolv resolvconf-list=error ret=direct]",
+			want:    "direct",
+		},
+		{
+			// The same files where openresolv works. It can have a base
+			// config that the backup doesn't.
+			name: "left_behind_by_direct_mode_openresolv",
+			env: env(
+				directModeFiles(),
+				resolvconf("openresolv")),
+			wantLog: "dns: [rc=resolvconf resolvconf=openresolv ret=openresolv]",
+			want:    "openresolv",
+		},
+		{
+			// The same files while a tailscaled with another --tun is
+			// using them.
+			name: "in_use_by_another_tailscaled_resolvectl",
+			env: env(
+				directModeFiles(),
+				otherTailscaledRunning(),
+				resolvconfIsResolvectl()),
+			wantLog: "dns: [rc=resolvconf resolvconf=openresolv ret=openresolv]",
+			want:    "openresolv",
+		},
+		{
+			// Not our file, so dnsMode doesn't run "resolvconf -i".
+			name: "resolvconf_is_resolvectl",
+			env: env(
+				resolvDotConf("# Managed by resolvconf", "nameserver 10.0.0.1"),
+				resolvconfIsResolvectl()),
+			wantLog: "dns: [rc=resolvconf resolvconf=openresolv ret=openresolv]",
+			want:    "openresolv",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -365,6 +410,8 @@ type envBuilder struct {
 	nmUsingResolved bool
 	nmVersion       string
 	resolvconfStyle string
+	resolvconfList  error
+	otherTailscaled bool
 }
 
 type envOption interface {
@@ -416,13 +463,26 @@ func env(opts ...envOption) newOSConfigEnv {
 			outside := cmpver.Compare(b.nmVersion, first) < 0 || cmpver.Compare(b.nmVersion, last) > 0
 			return !outside, nil
 		},
-		resolvconfStyle: func() string { return b.resolvconfStyle },
+		resolvconfStyle:   func() string { return b.resolvconfStyle },
+		resolvconfList:    func() error { return b.resolvconfList },
+		tailscaledRunning: func() bool { return b.otherTailscaled },
 	}
 }
 
 func resolvDotConf(ss ...string) envOption {
 	return envOpt(func(b *envBuilder) {
 		b.fs["/etc/resolv.conf"] = strings.Join(ss, "\n")
+	})
+}
+
+// directModeFiles are the resolv.conf that direct mode writes and the backup
+// of the original.
+func directModeFiles() envOption {
+	return envOpt(func(b *envBuilder) {
+		var buf bytes.Buffer
+		writeResolvConf(&buf, []netip.Addr{netip.MustParseAddr("100.100.100.100")}, nil)
+		b.fs[resolvConf] = buf.String()
+		b.fs[backupConf] = "nameserver 10.0.0.1"
 	})
 }
 
@@ -472,6 +532,21 @@ func nmRunning(version string, usingResolved bool) envOption {
 func resolvconf(s string) envOption {
 	return envOpt(func(b *envBuilder) {
 		b.resolvconfStyle = s
+	})
+}
+
+// resolvconfIsResolvectl is the symlink that systemd-resolved installs.
+// resolvconfStyle takes it for openresolv, but "resolvconf -i" fails.
+func resolvconfIsResolvectl() envOption {
+	return envOpt(func(b *envBuilder) {
+		b.resolvconfStyle = "openresolv"
+		b.resolvconfList = errors.New("exit status 1")
+	})
+}
+
+func otherTailscaledRunning() envOption {
+	return envOpt(func(b *envBuilder) {
+		b.otherTailscaled = true
 	})
 }
 
